@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,sans-serif;color:var(--color-text-primary,#1a1a1a);background:transparent;font-size:14px}
+button{font-family:inherit;cursor:pointer;border:0.5px solid var(--color-border-secondary,#ccc);border-radius:8px;padding:6px 12px;background:transparent;color:var(--color-text-primary,#1a1a1a);font-size:13px;transition:background 0.12s}
+button:hover{background:var(--color-background-secondary,#f5f5f5)}
+input,textarea,select{font-family:inherit;font-size:13px;color:var(--color-text-primary,#1a1a1a);background:var(--color-background-secondary,#f8f8f8);border:0.5px solid var(--color-border-tertiary,#ddd);border-radius:8px;padding:7px 10px;outline:none;width:100%}
+input:focus,textarea:focus,select:focus{border-color:#25D366}
+textarea{resize:vertical}
+th{text-align:left;font-weight:500;font-size:11px;color:var(--color-text-secondary,#666);white-space:nowrap;padding:8px 8px 4px;border-bottom:0.5px solid var(--color-border-tertiary,#eee);cursor:pointer;user-select:none;vertical-align:bottom}
+th.sort-active{color:#25D366}
+.th-inner{display:flex;flex-direction:column;gap:3px}
+.col-filter{font-size:11px;padding:3px 6px;border-radius:6px;width:100%;font-weight:400;border:0.5px solid var(--color-border-tertiary,#ddd);background:var(--color-background-primary,#fff)}
+td{padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-bottom:0.5px solid var(--color-border-tertiary,#eee);font-size:12px}
+.wa-btn{background:#25D366!important;color:#fff!important;border:none!important;border-radius:8px;padding:5px 9px;font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;text-decoration:none;line-height:1}
+.wa-btn:hover{background:#1ebe5a!important}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;z-index:999;padding:16px}
+.modal{background:var(--color-background-primary,#fff);border-radius:14px;border:0.5px solid var(--color-border-tertiary,#ddd);width:100%;max-width:520px;padding:1.25rem 1.5rem;max-height:90vh;overflow-y:auto}
+.tag{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;cursor:pointer;border:0.5px solid var(--color-border-tertiary,#ddd);background:var(--color-background-secondary,#f5f5f5);margin:2px}
+.tag:hover{border-color:#25D366;color:#25D366}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);border:0}
+.badge{display:inline-block;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:500}
+</style>
+</head>
+<body>
+<h2 class="sr-only">Gestión de clientes Inversiones Tecsycom con envío de WhatsApp</h2>
+<div id="app" style="padding:0 0 2rem"></div>
+
+<script>
+const COLUMNS=["NEGOCIO","Codigo","Cliente","dni","Direccion","Distrito","Ref-1","Ref-2","Estado","Tecnico","Cel_Tecnico","Tramo","Observaciones","Reingreso"];
+const DEFAULT_TPL="Estimado/a *{Cliente}*, le informamos sobre su servicio en {Direccion}, {Distrito}. Estado: *{Estado}*. Técnico: {Tecnico} ({Cel_Tecnico}). Tramo: {Tramo}. Observaciones: {Observaciones}.";
+
+let state={
+  rows:[],search:"",colFilters:{},
+  sortCol:null,sortAsc:true,
+  fileName:"",template:DEFAULT_TPL,
+  showTpl:false,phoneSource:"Ref-1",
+  modal:null,customMsg:""
+};
+
+function extractPhone(v){
+  if(v===null||v===undefined||v==="")return null;
+  const d=String(v).replace(/\D/g,"");
+  if(d.length>=9)return d.slice(-9);
+  return null;
+}
+function buildMsg(tpl,row){
+  return tpl.replace(/\{([\w-]+)\}/g,(_,k)=>row[k]!=null?row[k]:"");
+}
+function setState(patch){
+  Object.assign(state,patch);
+  render();
+}
+
+function handleFile(file){
+  if(!file)return;
+  const reader=new FileReader();
+  reader.onload=e=>{
+    try{
+      const wb=XLSX.read(e.target.result,{type:"array"});
+      const sn=wb.SheetNames.find(n=>n.trim().toUpperCase()==="BASE_PERUFIBRA");
+      if(!sn){alert("❌ No se encontró la hoja BASE_PERUFIBRA");return;}
+      const ws=wb.Sheets[sn];
+      const raw=XLSX.utils.sheet_to_json(ws,{defval:""});
+      const fh=raw.length?Object.keys(raw[0]):[];
+      const mapped=raw.map(r=>{
+        const obj={};
+        COLUMNS.forEach(col=>{
+          const m=fh.find(h=>h.trim().toLowerCase()===col.trim().toLowerCase());
+          obj[col]=m!==undefined?r[m]:"";
+        });
+        return obj;
+      });
+      setState({rows:mapped,fileName:file.name,colFilters:{},search:""});
+    }catch(err){alert("❌ Error al leer el archivo Excel.");}
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function getFiltered(){
+  const q=state.search.toLowerCase();
+  let r=state.rows;
+  if(q)r=r.filter(row=>COLUMNS.some(c=>String(row[c]).toLowerCase().includes(q)));
+  COLUMNS.forEach(col=>{
+    const fv=(state.colFilters[col]||"").toLowerCase().trim();
+    if(fv)r=r.filter(row=>String(row[col]).toLowerCase().includes(fv));
+  });
+  if(state.sortCol){
+    r=[...r].sort((a,b)=>{
+      const av=String(a[state.sortCol]).toLowerCase();
+      const bv=String(b[state.sortCol]).toLowerCase();
+      return state.sortAsc?av.localeCompare(bv):bv.localeCompare(av);
+    });
+  }
+  return r;
+}
+
+function sortBy(col){setState({sortCol:col,sortAsc:state.sortCol===col?!state.sortAsc:true});}
+
+function insertField(f){
+  const ta=document.getElementById("tplArea");
+  if(!ta)return;
+  const s=ta.selectionStart,e=ta.selectionEnd,v=ta.value;
+  const ins="{"+f+"}";
+  ta.value=v.slice(0,s)+ins+v.slice(e);
+  state.template=ta.value;
+  ta.focus();
+  ta.setSelectionRange(s+ins.length,s+ins.length);
+}
+
+function openModal(rowIdx){
+  const row=getFiltered()[rowIdx];
+  setState({modal:row,customMsg:buildMsg(state.template,row)});
+}
+function closeModal(){setState({modal:null,customMsg:""});}
+function restoreMsg(){
+  const m=buildMsg(state.template,state.modal);
+  const ta=document.getElementById("msgArea");
+  if(ta)ta.value=m;
+  state.customMsg=m;
+}
+
+function buildWALink(row,phoneCol,msg){
+  const ph=extractPhone(row[phoneCol]);
+  if(!ph)return null;
+  return "https://wa.me/51"+ph+"?text="+encodeURIComponent(msg);
+}
+
+function waIcon(size=16){
+  return `<svg width="${size}" height="${size}" fill="currentColor" viewBox="0 0 24 24"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347z"/><path d="M12 2C6.477 2 2 6.477 2 12c0 1.89.525 3.66 1.438 5.168L2 22l4.975-1.418A9.956 9.956 0 0 0 12 22c5.523 0 10-4.477 10-10S17.523 2 12 2zm0 18a7.946 7.946 0 0 1-4.032-1.1l-.29-.171-2.952.842.876-2.87-.189-.295A7.96 7.96 0 0 1 4 12c0-4.418 3.582-8 8-8s8 3.582 8 8-3.582 8-8 8z"/></svg>`;
+}
+
+function render(){
+  const app=document.getElementById("app");
+  const rows=state.rows;
+
+  if(!rows.length){
+    app.innerHTML=`
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:1.5rem;border-bottom:0.5px solid var(--color-border-tertiary,#eee);padding-bottom:1rem">
+      <div style="width:40px;height:40px;border-radius:10px;background:#25D366;display:flex;align-items:center;justify-content:center;flex-shrink:0;color:white">${waIcon(22)}</div>
+      <div>
+        <p style="margin:0;font-weight:500;font-size:17px">Inversiones Tecsycom</p>
+        <p style="margin:0;font-size:12px;color:var(--color-text-secondary,#666)">Gestión de clientes · Envío de WhatsApp</p>
+      </div>
+    </div>
+    <div id="dropzone" style="border:1.5px dashed var(--color-border-secondary,#ccc);border-radius:14px;padding:2.5rem 2rem;text-align:center;cursor:pointer;background:var(--color-background-secondary,#f8f8f8)">
+      <svg width="44" height="44" fill="none" viewBox="0 0 24 24" style="margin:0 auto 12px;display:block"><rect x="3" y="3" width="18" height="18" rx="2" stroke="var(--color-text-secondary,#aaa)" stroke-width="1.3"/><path d="M8 12h8M12 8v8" stroke="#25D366" stroke-width="1.5" stroke-linecap="round"/></svg>
+      <p style="font-weight:500;font-size:15px;margin-bottom:4px">Arrastra tu archivo Excel aquí</p>
+      <p style="font-size:13px;color:var(--color-text-secondary,#666);margin-bottom:10px">o haz clic para seleccionar</p>
+      <span style="font-size:12px;color:var(--color-text-tertiary,#aaa)">Requiere hoja: BASE_PERUFIBRA</span>
+      <input id="fileInput" type="file" accept=".xlsx,.xls" style="display:none">
+    </div>`;
+    document.getElementById("dropzone").addEventListener("click",()=>document.getElementById("fileInput").click());
+    document.getElementById("dropzone").addEventListener("dragover",e=>e.preventDefault());
+    document.getElementById("dropzone").addEventListener("drop",e=>{e.preventDefault();handleFile(e.dataTransfer.files[0]);});
+    document.getElementById("fileInput").addEventListener("change",e=>handleFile(e.target.files[0]));
+    return;
+  }
+
+  const filtered=getFiltered();
+  const colW={Observaciones:150,Direccion:140,Cliente:120,dni:65,Codigo:65,NEGOCIO:80,Tramo:75,Reingreso:70,Estado:80,"Ref-1":85,"Ref-2":85,Tecnico:100,Cel_Tecnico:90,Distrito:90};
+
+  // Column filter inputs
+  const thHtml=COLUMNS.map(c=>{
+    const isSort=state.sortCol===c;
+    const arrow=isSort?(state.sortAsc?" ↑":" ↓"):"";
+    return `<th style="width:${colW[c]||90}px" class="${isSort?"sort-active":""}">
+      <div class="th-inner">
+        <span onclick="sortBy('${c}')" style="display:flex;align-items:center;gap:2px">${c}${arrow}</span>
+        <input class="col-filter" type="text" placeholder="filtrar…" data-col="${c}" value="${(state.colFilters[c]||"").replace(/"/g,'&quot;')}" onclick="event.stopPropagation()">
+      </div>
+    </th>`;
+  }).join("")+`<th style="width:80px"><div class="th-inner"><span>WhatsApp</span></div></th>`;
+
+  const rowsHtml=filtered.map((row,i)=>{
+    const bg=i%2===0?"var(--color-background-primary,#fff)":"var(--color-background-secondary,#f9f9f9)";
+    const stL=String(row["Estado"]).toLowerCase();
+    const stColor=stL.includes("activ")?"#0F6E56":stL.includes("pend")?"#BA7517":stL.includes("inact")?"#A32D2D":"var(--color-text-primary,#1a1a1a)";
+    const cells=COLUMNS.map(col=>{
+      let val=String(row[col]);
+      if(col==="Ref-1"||col==="Ref-2"){const p=extractPhone(row[col]);if(p)val=p;}
+      const c=col==="Estado"?stColor:"var(--color-text-primary,#1a1a1a)";
+      const fw=col==="Estado"?"500":"400";
+      return `<td title="${val.replace(/"/g,"&quot;")}" style="color:${c};font-weight:${fw}">${val}</td>`;
+    }).join("");
+    // Direct WA link using <a> tag — does NOT close the current session
+    const quickMsg=buildMsg(state.template,row);
+    const ph1=extractPhone(row["Ref-1"]);
+    const waHref=ph1?"https://wa.me/51"+ph1+"?text="+encodeURIComponent(quickMsg):"#";
+    return `<tr style="background:${bg}">
+      ${cells}
+      <td>
+        <button class="wa-btn" data-idx="${i}" title="Editar y enviar mensaje">
+          ${waIcon(14)} Enviar
+        </button>
+      </td>
+    </tr>`;
+  }).join()||`<tr><td colspan="${COLUMNS.length+1}" style="padding:2rem;text-align:center;color:var(--color-text-secondary,#666)">Sin resultados.</td></tr>`;
+
+  let tplHtml="";
+  if(state.showTpl){
+    tplHtml=`<div style="background:var(--color-background-secondary,#f8f8f8);border:0.5px solid var(--color-border-tertiary,#eee);border-radius:12px;padding:1rem 1.25rem;margin-bottom:1rem">
+      <p style="font-weight:500;font-size:13px;margin-bottom:6px">Plantilla del mensaje WhatsApp</p>
+      <p style="font-size:11px;color:var(--color-text-secondary,#666);margin-bottom:7px">Clic en un campo para insertarlo donde está el cursor:</p>
+      <div style="margin-bottom:10px">${COLUMNS.map(c=>`<span class="tag" onclick="insertField('${c}')">{${c}}</span>`).join("")}</div>
+      <textarea id="tplArea" rows="4" style="margin-bottom:10px">${state.template.replace(/</g,"&lt;")}</textarea>
+      <p style="font-size:12px;font-weight:500;margin-bottom:5px">Columna con número de celular:</p>
+      <div style="display:flex;gap:8px">${["Ref-1","Ref-2"].map(col=>`<label style="display:flex;align-items:center;gap:5px;font-size:13px;padding:5px 12px;border:0.5px solid ${state.phoneSource===col?"#25D366":"var(--color-border-tertiary,#ddd)"};border-radius:8px;background:${state.phoneSource===col?"#E1F5EE":"transparent"}">
+        <input type="radio" name="ps" value="${col}" ${state.phoneSource===col?"checked":""} style="width:auto">${col}
+      </label>`).join("")}</div>
+    </div>`;
+  }
+
+  // Active filters badges
+  const activeFilters=Object.entries(state.colFilters).filter(([,v])=>v.trim());
+  const filterBadges=activeFilters.length?`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+    ${activeFilters.map(([col,val])=>`<span style="background:#E1F5EE;color:#0F6E56;border-radius:20px;padding:2px 10px;font-size:12px;display:flex;align-items:center;gap:5px">
+      ${col}: <strong>${val}</strong>
+      <span onclick="clearFilter('${col}')" style="cursor:pointer;font-size:14px;line-height:1">×</span>
+    </span>`).join("")}
+    <span onclick="clearAllFilters()" style="background:var(--color-background-secondary,#f5f5f5);color:var(--color-text-secondary,#666);border-radius:20px;padding:2px 10px;font-size:12px;cursor:pointer">Limpiar todo</span>
+  </div>`:"";
+
+  let modalHtml="";
+  if(state.modal){
+    const row=state.modal;
+    modalHtml=`<div class="overlay" id="overlay">
+      <div class="modal">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem">
+          <div style="display:flex;align-items:center;gap:8px;color:#25D366">${waIcon(20)}
+            <p style="margin:0;font-weight:500;font-size:15px;color:var(--color-text-primary,#1a1a1a)">Enviar mensaje WhatsApp</p>
+          </div>
+          <button onclick="closeModal()" style="border:none;background:none;font-size:18px;color:var(--color-text-secondary,#999);padding:2px 6px;cursor:pointer">✕</button>
+        </div>
+        <div style="background:var(--color-background-secondary,#f5f5f5);border-radius:8px;padding:10px 14px;margin-bottom:1rem">
+          <p style="margin:0 0 2px;font-weight:500;font-size:14px">${row["Cliente"]}</p>
+          <p style="margin:0;font-size:12px;color:var(--color-text-secondary,#666)">${row["Distrito"]} · ${row["NEGOCIO"]} · Estado: <strong>${row["Estado"]}</strong></p>
+        </div>
+        <p style="font-size:13px;font-weight:500;margin-bottom:6px">Selecciona el número destino:</p>
+        <div style="display:flex;gap:8px;margin-bottom:1rem;flex-wrap:wrap">
+          ${["Ref-1","Ref-2"].map(col=>{
+            const ph=extractPhone(row[col]);
+            const active=state.phoneSource===col;
+            return`<label style="display:flex;align-items:center;gap:6px;font-size:13px;padding:7px 12px;border:0.5px solid ${active?"#25D366":"var(--color-border-tertiary,#ddd)"};border-radius:8px;background:${active?"#E1F5EE":"transparent"};cursor:pointer">
+              <input type="radio" name="mps" value="${col}" ${active?"checked":""} style="width:auto" onchange="setState({phoneSource:'${col}'})">
+              <span>${col}:</span>
+              <strong style="color:${ph?"#0F6E56":"var(--color-text-secondary,#999)"}">${ph?"+51 "+ph:"sin número"}</strong>
+            </label>`;
+          }).join("")}
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <p style="font-size:13px;font-weight:500;margin:0">Mensaje (editable antes de enviar):</p>
+          <button onclick="restoreMsg()" style="font-size:11px;padding:2px 8px">↺ Restaurar</button>
+        </div>
+        <textarea id="msgArea" rows="5" style="margin-bottom:1rem">${state.customMsg.replace(/</g,"&lt;")}</textarea>
+        <p style="font-size:11px;color:var(--color-text-secondary,#666);margin-bottom:10px">El enlace abre WhatsApp Web en una nueva pestaña sin cerrar esta sesión.</p>
+        <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center">
+          <button onclick="closeModal()">Cancelar</button>
+          <a id="waLink" href="#" target="_blank" rel="noopener noreferrer" onclick="updateWALink(event)" class="wa-btn" style="padding:8px 16px;font-size:13px;font-weight:500;text-decoration:none">
+            ${waIcon(16)} Abrir en WhatsApp ↗
+          </a>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  app.innerHTML=`
+  <div style="display:flex;align-items:center;gap:12px;margin-bottom:1.25rem;border-bottom:0.5px solid var(--color-border-tertiary,#eee);padding-bottom:1rem">
+    <div style="width:38px;height:38px;border-radius:10px;background:#25D366;display:flex;align-items:center;justify-content:center;flex-shrink:0;color:white">${waIcon(22)}</div>
+    <div>
+      <p style="margin:0;font-weight:500;font-size:17px">Inversiones Tecsycom</p>
+      <p style="margin:0;font-size:12px;color:var(--color-text-secondary,#666)">Gestión de clientes · Envío de WhatsApp</p>
+    </div>
+    <div style="margin-left:auto;font-size:12px;color:var(--color-text-secondary,#666);text-align:right">
+      <span>${state.fileName}</span><br>
+      <strong>${filtered.length}</strong> de <strong>${rows.length}</strong> registros
+    </div>
+  </div>
+
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:0.75rem;align-items:center">
+    <div style="display:flex;align-items:center;gap:6px;flex:1;min-width:180px;background:var(--color-background-secondary,#f8f8f8);border:0.5px solid var(--color-border-tertiary,#ddd);border-radius:8px;padding:0 10px">
+      <svg width="15" height="15" fill="none" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" stroke="#999" stroke-width="1.5"/><path d="M21 21l-4.35-4.35" stroke="#999" stroke-width="1.5" stroke-linecap="round"/></svg>
+      <input id="searchInput" type="text" placeholder="Buscar en todos los campos..." value="${state.search}" style="border:none;background:transparent;flex:1;padding:7px 0;outline:none">
+    </div>
+    <button onclick="setState({showTpl:!state.showTpl})">✏ ${state.showTpl?"Ocultar":"Editar"} plantilla</button>
+    <button onclick="clearAllFilters()" title="Limpiar filtros de columna">⊘ Limpiar filtros</button>
+    <button onclick="setState({rows:[],fileName:'',colFilters:{},search:''})">↑ Nuevo archivo</button>
+  </div>
+
+  ${filterBadges}
+  ${tplHtml}
+
+  <div style="overflow-x:auto;border:0.5px solid var(--color-border-tertiary,#eee);border-radius:12px">
+    <table style="width:100%;border-collapse:collapse;table-layout:fixed;min-width:1100px">
+      <thead style="background:var(--color-background-secondary,#f5f5f5)"><tr>${thHtml}</tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+  </div>
+
+  ${modalHtml}`;
+
+  // Events
+  document.getElementById("searchInput")?.addEventListener("input",e=>setState({search:e.target.value}));
+  document.querySelectorAll(".col-filter").forEach(inp=>{
+    inp.addEventListener("input",e=>{
+      state.colFilters[e.target.dataset.col]=e.target.value;
+      setState({colFilters:{...state.colFilters}});
+    });
+  });
+  document.querySelectorAll("[data-idx]").forEach(btn=>{
+    btn.addEventListener("click",e=>openModal(parseInt(btn.dataset.idx)));
+  });
+  if(state.showTpl){
+    document.getElementById("tplArea")?.addEventListener("input",e=>{state.template=e.target.value;});
+    document.querySelectorAll("input[name='ps']").forEach(r=>r.addEventListener("change",e=>setState({phoneSource:e.target.value})));
+  }
+  if(state.modal){
+    document.getElementById("msgArea")?.addEventListener("input",e=>{state.customMsg=e.target.value;});
+    document.getElementById("overlay")?.addEventListener("click",e=>{if(e.target.id==="overlay")closeModal();});
+    // Set initial WA link
+    updateWALinkHref();
+    document.querySelectorAll("input[name='mps']").forEach(r=>r.addEventListener("change",e=>{
+      state.phoneSource=e.target.value;
+      updateWALinkHref();
+      render();
+    }));
+  }
+}
+
+function updateWALinkHref(){
+  const a=document.getElementById("waLink");
+  if(!a||!state.modal)return;
+  const ta=document.getElementById("msgArea");
+  if(ta)state.customMsg=ta.value;
+  const ph=extractPhone(state.modal[state.phoneSource]);
+  if(ph){
+    a.href="https://wa.me/51"+ph+"?text="+encodeURIComponent(state.customMsg||buildMsg(state.template,state.modal));
+    a.style.opacity="1";a.style.pointerEvents="auto";
+  }else{
+    a.href="#";
+    a.style.opacity="0.5";a.style.pointerEvents="none";
+    a.title="Sin número válido en "+state.phoneSource;
+  }
+}
+
+function updateWALink(e){
+  const ta=document.getElementById("msgArea");
+  if(ta)state.customMsg=ta.value;
+  const ph=extractPhone(state.modal[state.phoneSource]);
+  if(!ph){e.preventDefault();alert("Sin número válido en "+state.phoneSource);return;}
+  const a=document.getElementById("waLink");
+  if(a)a.href="https://wa.me/51"+ph+"?text="+encodeURIComponent(state.customMsg||buildMsg(state.template,state.modal));
+  // link opens naturally in new tab — does not close current session
+}
+
+function clearFilter(col){
+  delete state.colFilters[col];
+  setState({colFilters:{...state.colFilters}});
+}
+function clearAllFilters(){setState({colFilters:{}});}
+
+render();
+</script>
+</body>
+</html>
